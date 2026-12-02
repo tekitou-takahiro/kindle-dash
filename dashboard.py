@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -46,7 +47,12 @@ CONFIG = {
     # Yahoo!路線情報の近畿エリア一覧ページ(遅延のある路線だけが並ぶ)
     "yahoo_area_url": "https://transit.yahoo.co.jp/diainfo/area/6",
     "jrwest_base": "https://www.train-guide.westjr.co.jp/api/v3",
-    "news_rss": "https://www.nhk.or.jp/rss/news/cat0.xml",
+    # NHK のニュースは NHK ONE(news.web.nhk)へ移行。上から順に試す
+    "news_rss": [
+        "https://news.web.nhk/n-data/conf/na/rss/cat0.xml",
+        "https://www3.nhk.or.jp/rss/news/cat0.xml",
+        "https://www.nhk.or.jp/rss/news/cat0.xml",
+    ],
     "news_count": 4,
     # 何の日(記念日)を最大いくつ表示するか
     "kinenbi_count": 2,
@@ -94,10 +100,23 @@ WEEKDAYS = "月火水木金土日"
 # ------------------------------------------------------------------
 # 取得
 # ------------------------------------------------------------------
-def http_get(url: str, timeout: int = 15) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+def http_get(url: str, timeout: int = 20, tries: int = 3, headers: dict | None = None) -> bytes:
+    """一時的な通信エラーに備えて、少し間を空けて最大 tries 回やり直す。"""
+    import time
+    last = None
+    for k in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code in (400, 401, 403, 404, 410):  # やり直しても変わらないエラー
+                break
+        except Exception as e:  # noqa: BLE001
+            last = e
+        time.sleep(3 * (k + 1))
+    raise last
 
 
 @dataclass
@@ -152,6 +171,10 @@ def parse_jma(forecast: list) -> Weather:
             day.tmin = temp_area["temps"][i]
         else:
             day.tmax = temp_area["temps"][i]
+    # 昼以降の発表では、当日分が「最高気温」を2回並べた形になる(最低気温ではない)
+    today = dt.datetime.now(JST).date()
+    if today in days and days[today].tmin and days[today].tmin == days[today].tmax:
+        days[today].tmin = ""
 
     # 週間予報: 天気・降水確率
     w0 = week["timeSeries"][0]
@@ -305,12 +328,24 @@ def fetch_trains(dump_dir: Path | None) -> list[TrainStatus]:
 
 
 def fetch_news(dump_dir: Path | None) -> list[str]:
-    raw = http_get(CONFIG["news_rss"])
-    if dump_dir:
-        (dump_dir / "news.xml").write_bytes(raw)
-    root = ET.fromstring(raw)
-    titles = [i.findtext("title", "").strip() for i in root.iter("item")]
-    return [t for t in titles if t][: CONFIG["news_count"]]
+    urls = CONFIG["news_rss"]
+    if isinstance(urls, str):
+        urls = [urls]
+    last = None
+    for url in urls:
+        try:
+            raw = http_get(url, tries=2)
+            root = ET.fromstring(raw)
+            titles = [i.findtext("title", "").strip() for i in root.iter("item")]
+            titles = [t for t in titles if t]
+            if titles:
+                if dump_dir:
+                    (dump_dir / "news.xml").write_bytes(raw)
+                return titles[: CONFIG["news_count"]]
+        except Exception as e:  # noqa: BLE001
+            last = e
+            print(f"ニュース取得失敗 {url}: {e!r}", file=sys.stderr)
+    raise last or ValueError("ニュースが空")
 
 
 # ---- 1時間降水量(予報) --------------------------------------------
@@ -323,6 +358,41 @@ class HourlyRain:
 
 
 def fetch_rain(dump_dir: Path | None) -> HourlyRain:
+    try:
+        return fetch_rain_openmeteo(dump_dir)
+    except Exception as e:  # noqa: BLE001
+        print("Open-Meteo 失敗 → MET Norway で代用:", repr(e), file=sys.stderr)
+        return fetch_rain_metno(dump_dir)
+
+
+def fetch_rain_metno(dump_dir: Path | None) -> HourlyRain:
+    """MET Norway Locationforecast(予備)。時刻は UTC なので日本時間に直す。"""
+    lat, lon = CONFIG["lat_lon"]
+    url = f"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat:.4f}&lon={lon:.4f}"
+    # MET Norway は連絡先付きの User-Agent を求めるので、リポジトリの URL を名乗る
+    raw = http_get(url, headers={"User-Agent": "kindle-dash/1.0 github.com/tekitou-takahiro/kindle-dash"})
+    if dump_dir:
+        (dump_dir / "metno.json").write_bytes(raw)
+    ts = json.loads(raw)["properties"]["timeseries"]
+    now = dt.datetime.now(JST).replace(minute=0, second=0, microsecond=0)
+    hours, mm, hpa, cur = [], [], [], None
+    for row in ts:
+        tm = dt.datetime.fromisoformat(row["time"].replace("Z", "+00:00")).astimezone(JST)
+        inst = row["data"]["instant"]["details"]
+        if cur is None:
+            cur = inst.get("air_temperature")
+        nxt = (row["data"].get("next_1_hours") or {}).get("details") or {}
+        if tm >= now and len(hours) < CONFIG["rain_hours"] and "precipitation_amount" in nxt:
+            hours.append(tm.hour)
+            mm.append(float(nxt["precipitation_amount"]))
+            pr = inst.get("air_pressure_at_sea_level")
+            hpa.append(float(pr) if pr is not None else float("nan"))
+    if not hours:
+        raise ValueError("MET Norway: 予報データが空")
+    return HourlyRain(hours, mm, cur, hpa)
+
+
+def fetch_rain_openmeteo(dump_dir: Path | None) -> HourlyRain:
     """Open-Meteo の1時間降水量予報。日本域では気象庁モデルを含む合成予報になる。"""
     lat, lon = CONFIG["lat_lon"]
     url = ("https://api.open-meteo.com/v1/forecast"
